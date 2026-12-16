@@ -1,33 +1,30 @@
 # Real-Time E-Commerce Data Warehouse
 
-A change-data-capture pipeline that answers two kinds of question from one
-source of truth: *"what happened in the last ten seconds"* and *"what happened
-over all of history"* — without maintaining two pipelines to do it.
+CDC pipeline serving sub-second queries on fresh data and full-history analytics
+from a single ingestion path. PostgreSQL WAL → Debezium → Kafka (Avro) → Spark
+Structured Streaming → Pinot (hot) + Iceberg (cold), unified by Trino views.
 
-Row-level changes in PostgreSQL are captured by Debezium, streamed through
-Kafka, transformed by Spark Structured Streaming, and served from Apache Pinot
-(seconds-fresh, two days deep) alongside an Apache Iceberg lakehouse (complete,
-merged nightly). A single set of Trino views makes the seam between them
-invisible to whoever is querying.
+Runs on Docker Compose on one host.
+Setup, endpoints and runbook: **[`docs/OPERATIONS.md`](docs/OPERATIONS.md)**
 
-Everything runs on Docker Compose on one machine.
-**[Setup, endpoints and operational commands → `docs/OPERATIONS.md`](docs/OPERATIONS.md)**
+## Stack
 
----
+| Layer | Component | Version |
+|---|---|---|
+| Source | PostgreSQL (`wal_level=logical`) | latest |
+| CDC | Debezium Connect (`pgoutput`) | 2.7.3.Final |
+| Transport | Kafka (KRaft, no ZooKeeper for broker metadata) | cp-kafka 7.4.0 |
+| Schemas | Confluent Schema Registry | 7.4.0 |
+| Processing | Spark Structured Streaming (PySpark + Scala port) | 3.1.3 |
+| Object store | MinIO (S3A) | latest |
+| Hot store | Apache Pinot (REALTIME, `FULL` upsert) | latest |
+| Lakehouse | Apache Iceberg + REST catalog | 1.10.1 / iceberg-spark-runtime 1.3.1 |
+| Query | Trino | 483 |
+| BI | Superset | 4.1.1 |
+| Monitoring | Prometheus / Grafana / Alertmanager / Pushgateway | 3.5.0 / 11.6.1 / 0.28.1 / 1.11.1 |
 
-## The problem
-
-An analytics store wants two things that pull in opposite directions. Real-time
-dashboards need the newest row within seconds, which means a store optimised for
-ingestion and point lookups. Historical analysis needs every row ever written,
-which means cheap columnar storage and no retention limit. One system does one
-of these well.
-
-The usual answer is two pipelines — a streaming one and a batch one — which
-means two codebases, two definitions of every metric, and a standing question
-about why they disagree. This project runs **one** ingestion path and splits
-only at the serving layer, where the split is cheap and can be hidden behind a
-view.
+Entities: `users`, `products`, `payments`, `transactions`, `shippings`.
+The streaming job runs 3 queries per entity = **15 concurrent streaming queries**.
 
 ---
 
@@ -70,174 +67,202 @@ flowchart LR
     TRINO --> BI
 ```
 
-Five entities — users, products, payments, transactions, shippings — flow
-through identically. The Spark job runs three streaming queries per entity, 15
-in all.
+### Sinks
+
+Each CDC topic is read once and fanned out to three sinks:
+
+| Sink | Path / topic | Contents | Consumer |
+|---|---|---|---|
+| Kafka | `streaming_<entity>` | `after` image, flattened, key = PK, JSON | Pinot |
+| Parquet | `s3a://staging/<entity>` | all ops + `cdc_op`, `cdc_ts_ms`, `kafka_offset`, partitioned by `date` | nightly merge |
+| JSON | `s3a://dlq/<entity>` | decoded rows with null PK, base64 `raw_value` | manual inspection |
+
+Checkpoints: `s3a://checkpoints/{kafka,staging,dlq}/<entity>`.
+Kafka retention: 3 days, all 10 data topics, pre-created with
+`auto.create.topics.enable=false` on the broker.
 
 ---
 
 ## Design decisions
 
-### Capture the write-ahead log, not the application
+### CDC from the WAL, not dual-writes or polling
 
-Dual-writing from application code drifts the moment one write succeeds and the
-other fails, and polling a `last_modified` column misses deletes entirely. The
-WAL is the only record that cannot disagree with the database, because it *is*
-the database. Tables run with `REPLICA IDENTITY FULL` so Debezium emits a
-complete before-image, which is what makes a DELETE carry enough information to
-be replayed rather than just announced.
+`REPLICA IDENTITY FULL` on all five tables, so Debezium emits a full
+before-image. DELETEs carry a row image and can be replayed, not just observed.
 
-### One read of the stream, three sinks
+- Dual-writes drift when one write commits and the other fails.
+- Polling `last_modified_ts` cannot see deletes.
+- Cost: a replication slot retains WAL while consumers are behind.
 
-The Spark job reads each CDC topic once and fans out to three destinations with
-different jobs:
+### Hot/cold union is an anti-join on PK, not a date predicate
 
-| Sink | Contents | Purpose |
-|---|---|---|
-| `streaming_*` Kafka topics | `after` image, flattened, keyed by PK | feeds Pinot |
-| `staging/` Parquet | every change + `cdc_op`, `cdc_ts_ms`, `kafka_offset` | replay and merge source |
-| `dlq/` JSON | rows that decoded but have a null PK | inspection |
+`trino/views.sql` — all Pinot rows, plus Iceberg rows whose key Pinot lacks:
 
-Kafka retention is three days, which bounds only how far a consumer can rewind.
-The Parquet archive is what makes replay possible past that window without
-re-snapshotting Postgres — and because it keeps DELETEs (whose row image comes
-from `before`, since Debezium nulls `after`), it can reconstruct state, not just
-describe change.
+```sql
+SELECT transaction_id, ..., 'pinot' AS served_from
+FROM pinot.default.transactions
+UNION ALL
+SELECT c.transaction_id, ..., 'iceberg'
+FROM iceberg.cdc.transactions c
+WHERE NOT EXISTS (
+  SELECT 1 FROM pinot.default.transactions h WHERE h.transaction_id = c.transaction_id
+);
+```
 
-### Serve hot and cold behind one view — unioned by key, not by date
+A date-boundary split is incorrect here: Pinot's `date` is derived from
+`last_modified_ts` (generator's local clock), while staging partitions use
+`current_date()` on the Spark driver (UTC). Rows near the boundary would be
+double-counted or dropped depending on clock skew. The anti-join holds under any
+skew, and keeps serving if the merge stops running.
 
-Pinot answers in milliseconds but holds two days. Iceberg holds everything but
-is as stale as the last merge. The `iceberg.serving.*` views return every Pinot
-row plus the Iceberg rows whose key Pinot doesn't have, tagged with a
-`served_from` column.
+### Idempotent MERGE guarded on `cdc_ts_ms`
 
-Splitting on a date boundary would have been the obvious implementation and
-would have been wrong: Pinot's `date` comes from the generator's local clock
-while staging partitions use Spark's UTC clock, so rows near the boundary would
-be double-counted or dropped depending on which way the clocks sat. An
-anti-join on the primary key is correct regardless of either clock, and
-degrades safely — if the merge stops running, the views keep serving rather
-than developing a hole.
+Reduce staging to one row per key, then merge (`apps/merge_to_iceberg.py`):
 
-### A merge that is safe to run twice
+```python
+window = Window.partitionBy(pk).orderBy(col("cdc_ts_ms").desc(), col("kafka_offset").desc())
+```
 
-The nightly job reduces staging to the newest change per key (by source commit
-time, with Kafka offset as the tiebreak inside the same millisecond), then
-`MERGE`s into Iceberg under a `cdc_ts_ms >= target.cdc_ts_ms` guard. That guard
-is what makes re-running a no-op and stops an older change from overwriting a
-newer one already applied. The last fully merged date is stored as an Iceberg
-table property, so the job discovers its own starting point instead of being
-told.
+```sql
+MERGE INTO <target> t USING <staged_changes> s ON t.<pk> = s.<pk>
+WHEN MATCHED AND s.cdc_op  = 'd' AND s.cdc_ts_ms >= t.cdc_ts_ms THEN DELETE
+WHEN MATCHED AND s.cdc_op != 'd' AND s.cdc_ts_ms >= t.cdc_ts_ms THEN UPDATE SET ...
+WHEN NOT MATCHED AND s.cdc_op != 'd' THEN INSERT (...) VALUES (...)
+```
 
-Staging is partitioned by **processing** date rather than event date. A change
-that arrives late — the job was down over midnight — then lands in a partition
-that hasn't been merged yet, instead of one already marked complete and never
-revisited.
+- `kafka_offset` breaks ties within the same `ts_ms`.
+- The `>=` guard makes re-runs no-ops and blocks older changes from overwriting newer ones.
+- Watermark is `cdc.last-merged-date`, an Iceberg table property — the job reads its own start point.
+- Staging partitions by **processing** date (`current_date()`), not event date, so late arrivals land in an unmerged partition.
 
-### Fail loudly on schema drift
+### `from_avro` FAILFAST; DLQ scoped to null-PK rows
 
-`from_avro` runs in its default FAILFAST mode, so an incompatible schema change
-raises and takes down that entity's queries rather than quietly producing nulls.
-The dead-letter queue is deliberately narrow — it catches rows that decoded
-successfully but carry a null primary key, which is recoverable and worth
-inspecting later. A schema that no longer matches reality is neither, and
-absorbing it into the DLQ would turn a loud, fixable problem into a silent,
-growing one.
+Confluent wire format = 1-byte magic + 4-byte schema ID + Avro body:
 
-### Fetch Avro schemas once, at startup
+```python
+avro_body = expr(f"substring(value, {CONFLUENT_WIRE_HEADER_BYTES + 1}, length(value))")
+return from_avro(avro_body, avro_schema_json)
+```
 
-Confluent's wire format prefixes every message with the schema ID that wrote it,
-so fully correct decoding means resolving each record's own schema. This job
-fetches the latest schema per entity once, at startup, and strips the 5-byte
-header. The cost is explicit: an additive change decodes fine but won't surface
-the new field until restart, and an incompatible one fails the entity. For a
-pipeline whose schema changes when someone edits `models.py`, that is the right
-trade; a system with independently-deployed producers would need per-record
-resolution.
+The schema is fetched per entity once at startup from
+`/subjects/<topic>-value/versions/latest`, not resolved per record from the
+embedded schema ID.
 
-### Isolate failures per entity
+| Change | Behaviour |
+|---|---|
+| Additive (new field) | decodes against stale schema; field invisible until restart |
+| Incompatible | `from_avro` raises → entity's queries fail → logged by supervisor |
+| Decoded, null PK | → DLQ |
 
-The job starts 15 streaming queries. Awaiting all of them together meant any
-single query dying took down ingestion for all five entities — one malformed
-topic stopping four healthy ones. Each entity is now supervised independently:
-if one of its three queries fails, its siblings are stopped so the entity fails
-as a consistent unit, and the other four keep running.
+Per-record schema-ID resolution (e.g. ABRiS) is the correct general solution;
+rejected here because schemas change only when `src/models.py` changes.
 
-Supervision polls `lastProgress` and `exception()` rather than registering a
-listener, because PySpark 3.1 has no native `StreamingQueryListener` and the
-usual Py4J workaround cannot work either — Spark's listener is a Scala abstract
-class, and Py4J can only proxy interfaces. The Scala port, which has the real
-callback API, exists partly because of this.
+### Per-entity failure isolation
 
-### Key every message by its primary key
+One `awaitAnyTermination()` over all 15 queries meant one dead query stopped all
+five entities. Each entity now runs its own supervisor thread: on failure its
+sibling queries are stopped so the entity fails as a unit, other entities keep
+running.
 
-Pinot's `FULL` upsert mode resolves row versions within a partition. Unkeyed
-messages are distributed round-robin, so two versions of the same row can land
-in different partitions and never be reconciled — the table silently serves
-both. Keying by primary key is what makes upsert correct the moment a topic has
-more than one partition, which is exactly when nobody is watching for it.
+Supervision polls `q.lastProgress` / `q.exception()` rather than registering a
+listener:
 
----
+- `pyspark.sql.streaming.StreamingQueryListener` requires Spark ≥ 3.4; this pins 3.1.3.
+- The Py4J proxy workaround fails — `StreamingQueryListener` is a Scala abstract
+  class, and Py4J proxies interfaces only (`py4j.Py4JException: ... is not an
+  interface and cannot be used as a Python Proxy`).
+- The Scala port has the real callback API.
 
-## What this deliberately doesn't do
+### Kafka messages keyed by PK
 
-Being a single-machine project is a constraint, not an accident, and some of
-what follows from it would be wrong in production:
+```python
+df.selectExpr(f"CAST({pk} AS STRING) AS key", "to_json(struct(*)) AS value")
+```
 
-- **Single broker, single Pinot server, replication factor 1.** Every component
-  is a single point of failure. The pipeline is designed to *recover* — durable
-  volumes, surviving Connect offsets, resumable checkpoints, an idempotent
-  merge — not to stay available.
-- **Credentials live in `.env`** and are read straight into Spark configs. A real
-  deployment needs a secret manager; nothing here is encrypted at rest or in
-  transit.
-- **Superset's metadata is SQLite** on a volume, with no Celery workers.
-- **Freshness in the cold path is ~24 hours** by design. Pinot's two-day window
-  covers the gap, which is why the merge being stale for more than 36 hours is
-  an alerting condition rather than a correctness one.
-- **The Scala port isn't the job in use.** It exists for cluster mode with
-  `--supervise`, so Spark restarts a failed driver itself instead of relying on a
-  host-side shell loop. It passes its tests and runs, but the PySpark job is
-  still the one in routine use — and claiming otherwise would be more flattering
-  than true.
+Pinot `FULL` upsert dedupes within a partition. Unkeyed records round-robin
+across partitions, so two versions of one row can land in different partitions
+and both be served. Required for correctness as soon as a topic has > 1
+partition.
+
+### DELETE row image from `before`
+
+Debezium nulls `after` on delete, so the staging archive takes the row from
+`before` (`apps/helper.py`):
+
+```python
+row = when(col("e.op") == "d", col("e.before")).otherwise(col("e.after"))
+```
+
+The clean/Pinot path drops deletes instead — Pinot's upsert handles them via the
+keyed stream. Kafka's 3-day retention bounds replay; the Parquet archive is what
+allows replay past it without re-snapshotting Postgres.
 
 ---
 
-## Operability
+## Known limitations
 
-Failures in a streaming pipeline are quiet by default — a connector reports
-`RUNNING` while its task is `FAILED`, and CDC simply stops. Prometheus scrapes
-Kafka, Debezium, Pinot, Spark, Trino and MinIO; Grafana provisions dashboards
-for pipeline health and resource pressure; Alertmanager emails a deliberately
-short list of alerts, each of which means something is actually broken rather
-than that a number moved. The nightly merge reports its exit code and last
-success through Pushgateway, so a merge that silently stops running is itself an
-alert.
-
-The pure transformation functions take and return DataFrames with no I/O, which
-is what makes them unit-testable against a local SparkSession — CI runs them on
-every push, pinned to the same Spark version the containers run.
+| Limitation | Detail |
+|---|---|
+| No HA | Single broker, single Pinot server, `replication: 1`, RF 1 throughout. Designed to recover (durable volumes, surviving Connect offsets, resumable checkpoints, idempotent merge), not to stay available. |
+| Secrets | `.env` → env vars → Spark configs. No secret manager, no TLS, no auth on Kafka/Trino/Pinot. |
+| Cold-path freshness | ~24h (nightly merge). Pinot's 2-day window covers the gap; `IcebergMergeStale` fires at 36h. |
+| Schema evolution | Startup-time fetch only (see above). |
+| Superset metadata | SQLite on a volume, no Celery workers. |
+| Scala port | Builds, passes 10 ScalaTest cases, runs in cluster mode with `--supervise`. Not yet the job in routine use; `helper.py` still holds a second copy of the CDC logic. |
+| Pinot/ZooKeeper state | No volumes — cluster state rebuilt by `start_pipeline.sh` on each start. |
 
 ---
 
-## Repository layout
+## Monitoring
+
+A `RUNNING` connector with a `FAILED` task stops CDC silently, so alerting
+targets task state, not connector state:
 
 ```
-apps/            Spark jobs: streaming entrypoint, transforms, Iceberg merge
-scala-app/       Scala port of the streaming job (Maven, ScalaTest)
-src/             Faker data generator writing into PostgreSQL
+sum(kafka_connect_task_status{status="running"}) < 1
+```
+
+Prometheus scrapes Kafka and Debezium (JMX javaagent), Pinot
+controller/broker/server (bundled agent), Spark master/workers/driver
+(`PrometheusServlet`), Trino, MinIO, Pushgateway. The nightly merge pushes
+`iceberg_merge_last_exit_code` and `iceberg_merge_last_success_timestamp_seconds`
+to Pushgateway, so a merge that stops running alerts on staleness.
+
+Grafana dashboards: **Pipeline health**, **Resources**. Alert rules:
+`monitoring/prometheus/rules/pipeline.yml`.
+
+---
+
+## Tests
+
+Transform functions in `apps/helper.py` and `apps/merge_to_iceberg.py` are pure
+(DataFrame in, DataFrame out, no I/O), so they run against a local SparkSession:
+
+```bash
+pip install -r requirements-test.txt && pytest tests/ -v
+```
+
+CI: Java 11 + Python 3.9 + `pyspark==3.1.3`, matching the container runtime.
+Scala suite runs via `script/build_scala_app.sh`; not wired into CI.
+
+---
+
+## Layout
+
+```
+apps/            Spark jobs: extract_data.py, helper.py, merge_to_iceberg.py
+scala-app/       Scala port (Maven, ScalaTest)
+src/             Faker generator → PostgreSQL
 sql/             REPLICA IDENTITY FULL + status triggers
-pinot/           Pinot schemas and REALTIME table definitions
-trino/           catalog properties + the hot/cold serving views
-superset/        Superset config, bootstrap, dashboards-as-code
-monitoring/      Prometheus, Alertmanager, Grafana, JMX exporter configs
-script/          setup, start/stop and operational scripts
-tests/           pytest unit tests for the transforms (run in CI)
+pinot/           schemas + REALTIME table configs (5 entities)
+trino/           catalog properties + hot/cold serving views
+superset/        config, bootstrap, dashboards-as-code
+monitoring/      Prometheus, Alertmanager, Grafana, JMX configs
+script/          setup, start/stop, operational scripts
+tests/           pytest unit tests (CI)
 docs/            operational reference
 ```
 
----
-
 ## License
 
-Released under the MIT License.
+MIT
