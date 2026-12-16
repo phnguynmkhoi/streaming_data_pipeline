@@ -18,3 +18,4 @@ CLAUDE.md
 monitoring/jmx/*.jar
 monitoring/alertmanager/alertmanager.yml
 scala-app/target/
+REVIEW.md
