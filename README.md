@@ -23,8 +23,8 @@ Setup, endpoints and runbook: **[`docs/OPERATIONS.md`](docs/OPERATIONS.md)**
 | BI | Superset | 4.1.1 |
 | Metrics | Prometheus / Grafana / Alertmanager / Pushgateway | 3.5.0 / 11.6.1 / 0.28.1 / 1.11.1 |
 
-Entities: `users`, `products`, `payments`, `transactions`, `shippings`.
-The streaming job runs 3 queries per entity = **15 concurrent streaming queries**.
+Entities: `users`, `products`, `payments`, `transactions`, `shippings` — five
+tables, one code path, 3 streaming queries each.
 
 ---
 
@@ -32,19 +32,19 @@ The streaming job runs 3 queries per entity = **15 concurrent streaming queries*
 
 ```mermaid
 flowchart LR
-    GEN["src/main.py<br/>Faker generator<br/>INSERT · UPDATE · DELETE"]
+    GEN["Generator<br/>INSERT · UPDATE · DELETE"]
     PG[("PostgreSQL<br/>wal_level=logical<br/>REPLICA IDENTITY FULL")]
     DBZ["Debezium<br/>Kafka Connect"]
     SR["Schema Registry"]
-    CDCT[["Kafka — CDC topics<br/>transactions_streaming.public.*<br/>Avro"]]
+    CDCT[["Kafka — CDC topics<br/>Avro envelope"]]
     SPK["Spark Structured Streaming<br/>decode · split · fan out"]
-    CLEAN[["Kafka — clean topics<br/>streaming_*<br/>JSON, keyed by PK"]]
-    STG[("MinIO · staging/<br/>Parquet change archive<br/>every op, incl. DELETE")]
-    DLQ[("MinIO · dlq/")]
+    CLEAN[["Kafka — clean topics<br/>JSON, keyed by PK"]]
+    STG[("Object store · staging<br/>Parquet change log<br/>every op, incl. DELETE")]
+    DLQ[("Object store · DLQ")]
     MERGE["Nightly MERGE<br/>latest change per key"]
     PINOT[("Apache Pinot<br/>FULL upsert · 2 days")]
     ICE[("Iceberg lakehouse<br/>full history")]
-    TRINO["Trino<br/>iceberg.serving.*"]
+    TRINO["Trino<br/>unified serving views"]
     BI["Superset"]
 
     GEN --> PG
@@ -67,331 +67,255 @@ flowchart LR
     TRINO --> BI
 ```
 
----
-
-## Data flow
-
-End-to-end path of a single row mutation.
-
-### 1 · Mutation
-
-`src/main.py` writes to PostgreSQL via SQLAlchemy — a weighted mix of INSERT
-(0.5), UPDATE (0.4) and DELETE (0.1); deletes are scoped to
-`transactions`/`shippings`. Every row carries `last_modified_ts`
-(`str(datetime.now())`) and a `status` column. `sql/trigger.sql` installs a
-`BEFORE UPDATE` trigger per table forcing `status := 'UPDATED'`.
-
-### 2 · Logical decoding
-
-PostgreSQL runs with `wal_level=logical`. Debezium consumes the WAL through a
-`pgoutput` replication slot. All five tables are set `REPLICA IDENTITY FULL`
-(`sql/postgres.sql`), so UPDATE and DELETE events carry a fully populated
-`before` image rather than only the key.
-
-### 3 · Avro encode and publish
-
-Connector config (`debezium-connector-postgres.json`): `topic.prefix=transactions_streaming`,
-`time.precision.mode=connect`, `AvroConverter` for both key and value.
-
-The envelope schema is registered under subject
-`transactions_streaming.public.<table>-value` and the event is published to topic
-`transactions_streaming.public.<table>`:
-
-```
-value = [1 byte magic 0x00][4 bytes schema ID][Avro body]
-
-body: { before: <row|null>, after: <row|null>, op: "c"|"u"|"d"|"r",
-        source: { ts_ms, ... }, ts_ms }
-```
-
-`op` is `r` for snapshot reads, `c`/`u`/`d` for live changes. `after` is null for
-`d`; `before` is null for `c`.
-
-### 4 · Read
-
-`apps/helper.py: read_kafka_stream` — `startingOffsets=earliest`, projecting only
-`value` and `offset`. `value` stays `BinaryType`; casting to string corrupts the
-Avro bytes.
-
-### 5 · Decode
-
-The value schema is fetched once per entity at job startup from
-`/subjects/<subject>/versions/latest`, then the 5-byte wire header is stripped
-before decoding:
-
-```python
-avro_body = expr(f"substring(value, {CONFLUENT_WIRE_HEADER_BYTES + 1}, length(value))")
-from_avro(avro_body, avro_schema_json)
-```
-
-### 6 · Split and fan out
-
-The decoded stream feeds three independent sinks per entity:
-
-| Sink | Transform | Destination |
-|---|---|---|
-| **Clean** | `after` not null → split on `after.<pk>` null → `selectExpr("after.*")` → derive `date` from `last_modified_ts` → `CAST(pk AS STRING) AS key, to_json(struct(*)) AS value` | Kafka `streaming_<entity>` |
-| **Staging** | `row = before if op='d' else after` → `select row.*, cdc_op, cdc_ts_ms, kafka_offset` → drop null PK → `date = current_date()` | Parquet `s3a://staging/<entity>`, partitioned by `date` |
-| **DLQ** | `after` decoded but `after.<pk>` is null → `base64(raw_value), entity` | JSON `s3a://dlq/<entity>` |
-
-`cdc_ts_ms` is `source.ts_ms` (source commit time, not Kafka ingest time).
-Checkpoints: `s3a://checkpoints/{kafka,staging,dlq}/<entity>`.
-
-The clean path drops deletes (`after` is null); Pinot applies them through the
-keyed stream. The staging path keeps them, which is what makes it a complete
-change log.
-
-### 7 · Hot ingestion
-
-Pinot REALTIME tables consume the clean topics directly —
-`consumer.type=lowlevel`, `KafkaJSONMessageDecoder`, `upsertConfig.mode=FULL`,
-`primaryKeyColumns=[<pk>]`, `instanceSelectorType=strictReplicaGroup` (required
-by upsert). `timeColumnName=last_modified_ts`; segments flush at 24h or 100 MB;
-retention 2 days.
-
-Indexing (`transactions`): sorted on `last_modified_ts`, inverted on
-`user_id`/`product_id`/`status`, bloom filters on `transaction_id`/`user_id`.
-
-### 8 · Cold consolidation
-
-Nightly at `MERGE_AT` (default 01:00) the scheduler container submits
-`apps/merge_to_iceberg.py`:
-
-1. Read `s3a://staging/<entity>`, keep partitions `date > cdc.last-merged-date`.
-2. Exclude today's open partition (unless `--include-today`).
-3. Reduce to one row per key:
-   `Window.partitionBy(pk).orderBy(col("cdc_ts_ms").desc(), col("kafka_offset").desc())`.
-4. `MERGE INTO lakehouse.cdc.<entity>` — delete on `cdc_op='d'`, otherwise
-   upsert, every branch guarded by `s.cdc_ts_ms >= t.cdc_ts_ms`.
-5. Write the new watermark to the `cdc.last-merged-date` table property.
-
-### 9 · Serving
-
-Trino mounts both stores (`pinot.default.*`, `iceberg.cdc.*`) and exposes
-`iceberg.serving.*`: all Pinot rows, plus Iceberg rows whose key Pinot no longer
-holds, tagged with `served_from`.
-
-```sql
-SELECT transaction_id, ..., 'pinot' AS served_from FROM pinot.default.transactions
-UNION ALL
-SELECT c.transaction_id, ..., 'iceberg' FROM iceberg.cdc.transactions c
-WHERE NOT EXISTS (
-  SELECT 1 FROM pinot.default.transactions h WHERE h.transaction_id = c.transaction_id
-);
-```
-
-The boundary is an anti-join on the primary key, not a date predicate: Pinot's
-`date` derives from `last_modified_ts` (generator's local clock) while staging
-partitions use `current_date()` on the Spark driver (UTC). A date split would
-double-count or drop rows under clock skew; the anti-join is correct regardless
-and keeps serving if the merge stops.
+| Stage | Input | Output | Latency |
+|---|---|---|---|
+| Capture | WAL records | Avro change events on per-table topics | sub-second |
+| Process | Avro envelope | keyed JSON + Parquet change log + DLQ | seconds |
+| Hot load | keyed JSON | queryable upserted rows | seconds |
+| Consolidate | Parquet change log | Iceberg table state | nightly |
+| Serve | both stores | single logical table | query time |
 
 ---
 
-## Data engineering concerns
+## Ingestion
 
-### Data quality
+Capture is log-based, not query-based. Debezium reads the write-ahead log
+through a logical replication slot, so every committed mutation is observed
+exactly once in commit order, including deletes — which a `last_modified`
+polling strategy cannot see and a dual-write strategy cannot guarantee.
 
-Validation is positional — each stage enforces what it alone can see.
+Tables are configured to emit full before-images, so an UPDATE carries both row
+versions and a DELETE carries the row it removed rather than only its key. This
+is what makes change events replayable into state rather than merely
+descriptive.
 
-| Stage | Gate | Failure route |
+Change events are Avro-encoded against the Schema Registry. Each event is an
+envelope: previous row image, new row image, operation type (create, update,
+delete, snapshot-read), and source metadata including the commit timestamp. The
+commit timestamp — not the Kafka ingest time — is the ordering authority
+everywhere downstream.
+
+Topics are pre-created with explicit retention and broker-side auto-creation is
+disabled, so topic configuration is deliberate rather than inherited from
+defaults on first write.
+
+---
+
+## Stream processing
+
+One Spark Structured Streaming application consumes every CDC topic and fans
+each out to three sinks with distinct contracts:
+
+| Sink | Contents | Serves |
 |---|---|---|
-| Debezium → Kafka | Avro schema registered per subject; producer rejects non-conforming records | connector task FAILED |
-| Spark decode | `from_avro` FAILFAST | raises → entity's queries stop → `entity_failed` logged |
-| Spark split | `after.<pk> IS NOT NULL` | → `s3a://dlq/<entity>` as base64 |
-| Staging | `row.<pk> IS NOT NULL` | dropped (already in DLQ) |
-| Pinot | typed schema, `primaryKeyColumns` | segment ingestion error |
-| Iceberg MERGE | `cdc_ts_ms` monotonicity guard | stale change discarded |
+| **Clean topic** | new row image, flattened, keyed by primary key, JSON | hot store ingestion |
+| **Change log** | every operation with its type, commit timestamp and stream offset, partitioned by processing date | consolidation and replay |
+| **Dead-letter** | records that decoded but carry no primary key | inspection |
 
-The DLQ is scoped to rows that decoded but carry a null primary key — recoverable
-and inspectable. An undecodable record is not absorbed: it fails the entity
-loudly, since a schema mismatch is a pipeline defect, not a data defect.
+The clean stream drops deletes — the hot store applies them through its keyed
+upsert — while the change log retains them, which is what makes it a complete
+and independently replayable history.
 
-### Schema evolution
+Decoding is strict. A record that cannot be decoded against the registered
+schema fails its entity rather than being coerced to nulls or diverted to the
+dead-letter queue: an undecodable record indicates a pipeline defect, whereas a
+decodable record with a missing key indicates a data defect, and only the second
+is worth quarantining.
 
-One subject per CDC topic. Spark fetches the latest schema per entity at startup
-rather than resolving each record's embedded schema ID.
+**Failure isolation.** Queries are grouped per entity and supervised
+independently. If one query of an entity fails, that entity's remaining queries
+are stopped so it fails as a consistent unit, while the other four entities
+continue. A single malformed topic degrades one table, not the warehouse.
 
-| Change | Behaviour |
+---
+
+## Hot serving
+
+The hot store consumes the clean topics directly into real-time tables with
+full upsert semantics keyed on the primary key, so update and delete events
+mutate query results rather than accumulating as additional rows. Routing is
+constrained so all replicas of a partition are selected together, which upsert
+correctness requires.
+
+Because upsert resolves row versions *within* a partition, messages are keyed by
+primary key upstream. Unkeyed records distribute round-robin, which would place
+two versions of the same row in different partitions and let both be served.
+
+Tables are sorted on the event timestamp, with inverted indexes on the common
+filter columns and bloom filters on the identifier columns. Segments flush on a
+time or size threshold; retention is two days.
+
+---
+
+## Cold consolidation
+
+A scheduled batch job folds the change log into the lakehouse once per day:
+
+1. Read only partitions newer than the stored watermark.
+2. Exclude the current, still-open partition.
+3. Reduce to one row per key — newest commit timestamp wins, stream offset
+   breaks ties inside the same millisecond.
+4. Merge into the lakehouse table: delete where the operation was a delete,
+   otherwise upsert.
+5. Advance the watermark, stored as a table property so the job derives its own
+   starting point.
+
+The change log is partitioned by **processing** date rather than event date.
+A change that arrives after its event date — a restart spanning midnight, a
+replay, a backfill — therefore lands in a partition not yet consolidated,
+instead of one already finalised.
+
+---
+
+## Unified serving
+
+Hot and cold stores are joined behind one logical table per entity: every row
+from the hot store, plus rows from the lakehouse whose key the hot store no
+longer holds, each tagged with its origin. Consumers query one name and receive
+complete history at the freshest available version.
+
+The boundary is an anti-join on primary key, not a date predicate. The two
+stores derive their dates from different clocks — the hot store from the event
+timestamp, the change log from the writer's wall clock in UTC — so a date split
+would double-count or drop rows under skew. A key-based split is correct under
+any skew, and degrades safely: if consolidation stops, the views keep serving
+rather than developing a gap.
+
+Because the hot window (two days) exceeds the consolidation interval (one day),
+a key leaves the hot store only after it is already in the lakehouse. Staleness
+alerting fires inside that margin.
+
+---
+
+## Idempotency
+
+Transport is at-least-once. Correctness comes from making every sink
+idempotent and key-addressed rather than from distributed transactions.
+
+| Sink | Guarantee | Duplicate resolution |
+|---|---|---|
+| Object-store writes | exactly-once — a commit log makes partial batches invisible to readers | n/a |
+| Clean topics | at-least-once — no transactional producer | collapsed downstream by keyed upsert |
+| Hot store | idempotent per key | newest version per key wins |
+| Lakehouse merge | idempotent per key | a change older than the stored one is discarded |
+
+Every merge branch is guarded on the commit timestamp, so re-running a
+consolidation is a no-op and an out-of-order change can never overwrite a newer
+one already applied. Replaying any window therefore cannot change the served
+result — which is what makes recovery routine rather than risky.
+
+---
+
+## Schema management
+
+Schemas are contracts held outside the payload: the producer registers them, the
+consumer resolves them, and the wire format carries a schema identifier rather
+than the schema itself.
+
+The stream processor resolves the current schema per entity once at startup
+rather than per record. The trade is explicit:
+
+| Change | Effect |
 |---|---|
-| Additive (new nullable field) | decodes against the stale schema; new field invisible until job restart |
-| Incompatible (type change, PK rename) | `from_avro` raises → entity fails → alert |
-| Column drop | decodes; field reads null |
+| Additive | decodes against the held schema; new field appears after a restart |
+| Incompatible | decode fails; the entity stops and alerts |
+| Removal | decodes; field reads null |
 
-Per-record schema-ID resolution (e.g. ABRiS) is the general solution; not used
-here because schemas change only when `src/models.py` changes.
+Per-record schema resolution is the general solution and the right one when
+producers deploy independently. Here schemas change only when the source model
+changes, so a startup-time fetch is sufficient and avoids a registry lookup on
+the hot path.
 
-### Delivery semantics
+---
 
-Transport is at-least-once; correctness comes from idempotent, key-addressed
-sinks rather than from transactional writes.
-
-| Sink | Guarantee | Duplicate handling |
-|---|---|---|
-| Parquet / JSON (FileStreamSink) | exactly-once — `_spark_metadata` commit log makes partial batches invisible | n/a |
-| Kafka `streaming_*` | at-least-once — no transactional producer configured | collapsed by Pinot `FULL` upsert on PK |
-| Pinot | idempotent per key | newest version per PK wins |
-| Iceberg MERGE | idempotent per key | `cdc_ts_ms >=` guard makes re-runs no-ops |
-
-Net effect: a replayed batch cannot change the served result.
-
-### Ordering
-
-Kafka orders within a partition only. Messages are keyed by primary key
-(`CAST(pk AS STRING) AS key`), so every version of a row hashes to one partition
-and arrives in commit order. Unkeyed records would round-robin and let two
-versions of a row be served simultaneously once a topic has more than one
-partition.
-
-At merge time, order is reconstructed explicitly: `cdc_ts_ms` descending, with
-`kafka_offset` as the tiebreak inside the same millisecond.
-
-### Late and out-of-order data
-
-Staging is partitioned by **processing** date (`current_date()` at write time),
-not event date. A change arriving after its event date — job down over midnight,
-Kafka rewind, backfill — lands in a partition that has not been merged yet,
-rather than one already marked complete.
-
-The merge only finalises partitions strictly before `current_date()`, so the open
-partition is never marked merged while writes can still land in it. Combined with
-the `cdc_ts_ms` guard, an out-of-order change can never overwrite a newer one
-already applied.
-
-### Deletes
-
-Debezium nulls `after` on delete, so the row image is taken from `before`:
-
-```python
-row = when(col("e.op") == "d", col("e.before")).otherwise(col("e.after"))
-```
-
-This propagates as `cdc_op='d'` into staging, becomes
-`WHEN MATCHED AND s.cdc_op = 'd' ... THEN DELETE` in Iceberg, and is reflected in
-Pinot through `FULL` upsert on the keyed stream. `REPLICA IDENTITY FULL` is what
-makes the deleted row's full image available at all.
-
-### Replay and backfill
+## Replay and recovery
 
 Three tiers, cheapest first:
 
 | Scope | Mechanism | Window |
 |---|---|---|
-| Re-read recent stream | reset consumer / delete `s3a://checkpoints/<sink>/<entity>` | 3 days (Kafka retention) |
-| Rebuild cold history | re-merge from `s3a://staging/` | full archive |
-| Rebuild everything | drop the replication slot → Debezium re-snapshots | source of truth |
+| Reprocess recent stream | discard stream checkpoints and re-consume | broker retention (3 days) |
+| Rebuild cold history | re-consolidate from the Parquet change log | full archive |
+| Rebuild everything | drop the replication slot and re-snapshot the source | source of truth |
 
-Kafka retention bounds only how far a consumer can rewind. The Parquet archive is
-what allows reconstruction past that window without touching Postgres, and the
-merge's idempotency is what makes replaying it safe.
+Broker retention bounds only how far a consumer can rewind; the change log is
+what permits reconstruction beyond it without touching the source database.
 
-### Failure isolation
+State is durable across restarts by design: source data, topics, consumer and
+connector offsets, stream checkpoints, the change log and the lakehouse all sit
+on volumes, and the replication slot is retained deliberately — dropping it
+forces a full re-snapshot. Only the hot store's cluster metadata is ephemeral,
+and it is reconstructed idempotently on startup.
 
-15 queries run under 5 per-entity supervisors. If one of an entity's three
-queries fails, its siblings are stopped so the entity fails as a consistent
-unit; the other four entities keep running. A single poison topic therefore
-degrades one entity, not the pipeline.
+---
 
-Supervision polls `q.lastProgress` / `q.exception()` rather than registering a
-listener: `StreamingQueryListener` requires Spark ≥ 3.4 (this pins 3.1.3), and
-the Py4J proxy workaround fails because the listener is a Scala abstract class,
-not an interface (`py4j.Py4JException: ... is not an interface and cannot be used
-as a Python Proxy`). The Scala port has the real callback API.
+## Observability
 
-### State durability
+Streaming failures are quiet. A connector can report healthy while its task has
+died, and capture simply stops with no error surface. Instrumentation therefore
+targets silence rather than errors:
 
-| State | Survives restart | Backed by |
-|---|---|---|
-| Source data | yes | `postgres_data` volume |
-| Kafka topics + Connect offsets | yes | `kafka-data` volume (KRaft metadata log) |
-| Replication slot | yes | retained deliberately; dropping it forces a re-snapshot |
-| Stream offsets | yes | `s3a://checkpoints/` |
-| Parquet / DLQ / Iceberg | yes | `minio-volume`, `iceberg-catalog` |
-| Pinot + ZooKeeper cluster state | **no** | rebuilt idempotently by `start_pipeline.sh` |
-
-### Observability
-
-Streaming failures are silent by default: a Connect connector reports `RUNNING`
-while its task is `FAILED`, and CDC simply stops. Instrumentation targets the
-silent classes.
-
-| Silent failure | Signal |
+| Silent failure | Detected by |
 |---|---|
-| Connector up, task dead | `sum(kafka_connect_task_status{status="running"}) < 1` |
-| Debezium falling behind | `debezium_postgres_millisecondsbehindsource > 300000` |
-| Producer stopped | `increase(kafka_log_end_offset{topic=~"transactions_streaming.*"}[15m]) == 0` |
-| Nightly merge stopped running | `time() - iceberg_merge_last_success_timestamp_seconds > 129600` |
-| Merge erroring | `iceberg_merge_last_exit_code != 0` |
-| Memory pressure | `jvm_memory_used_bytes{area="heap"} / jvm_memory_max_bytes{area="heap"} > 0.9` |
+| Connector healthy, task dead | running-task count below one |
+| Capture falling behind | replication lag beyond five minutes |
+| Producer stopped | no offset growth on CDC topics over fifteen minutes |
+| Scheduled consolidation stopped running | time since last success beyond 36 hours |
+| Consolidation failing | non-zero exit code |
+| Memory pressure | heap utilisation above 90% |
 
-Scrape targets: Kafka and Debezium (JMX javaagent), Pinot
-controller/broker/server (bundled agent), Spark master/workers/driver
-(`PrometheusServlet`), Trino, MinIO, Pushgateway. The batch merge has no
-scrapeable endpoint, so it pushes exit code, duration and last-success timestamp
-to Pushgateway — which is what makes "the job stopped running" observable rather
-than invisible.
+Every JVM component exposes metrics for scraping; the batch consolidation has no
+long-lived endpoint, so it pushes exit code, duration and last-success timestamp
+to a gateway — which is what makes *a job that stopped running* observable at
+all. Dashboards cover pipeline health and resource pressure; alerts are
+deliberately few, each meaning something is broken rather than that a number
+moved.
 
-The streaming job emits structured JSON per batch (`event`, `query`, `batch_id`,
-`input_rows`, `rows_per_sec`, `batch_duration_ms`), so per-query throughput is
-greppable without the Spark UI.
+The stream processor emits structured per-batch records — query name, batch id,
+input rows, throughput, batch duration — so per-query behaviour is greppable
+without the Spark UI.
 
-### Resource governance
+---
 
-Every container has an explicit `mem_limit` and matching JVM heap cap — Trino
-alone would otherwise claim 80% of host memory and starve the rest. Streaming
-jobs submit with `spark.cores.max=2` so the standalone scheduler leaves cores
-free for the merge driver; without it a streaming app holds every core and the
-merge never starts.
-
-### Retention tiering
+## Retention
 
 | Layer | Retention | Role |
 |---|---|---|
-| PostgreSQL | unbounded | source of truth |
-| Kafka CDC + clean topics | 3 days | replay buffer |
-| Pinot | 2 days | hot serving |
-| MinIO staging | unbounded | replay + merge source |
-| Iceberg | unbounded | cold serving |
+| Source database | unbounded | system of record |
+| Kafka topics | 3 days | replay buffer |
+| Hot store | 2 days | low-latency serving |
+| Parquet change log | unbounded | replay source, consolidation input |
+| Lakehouse | unbounded | historical serving |
 
-Pinot's 2 days exceeds the merge interval (24h), so a key ages out of Pinot only
-after it is already in Iceberg. `IcebergMergeStale` fires at 36h — inside that
-margin.
+Each layer holds data only as long as the layer behind it needs to reconstruct
+it, with the hot window deliberately wider than the consolidation interval.
 
-### Testing
+---
 
-Transforms are pure (DataFrame in, DataFrame out, no I/O), so they run against a
-local SparkSession with no broker or object store:
+## Testing
 
-```bash
-pip install -r requirements-test.txt && pytest tests/ -v
-```
-
-13 cases cover: envelope decode, good/bad split, null-PK routing, decode-failure
-raise, delete row-image selection from `before`, tombstone/null-key drops, date
-derivation (including unparseable timestamps), Kafka key projection,
-latest-change-per-key and its same-millisecond offset tiebreak, and the Schema
-Registry subject URL. `merge_sql` string construction is not covered.
-
-CI pins Java 11 + Python 3.9 + `pyspark==3.1.3` to match the container runtime.
-The Scala suite (10 cases, mirroring the Python scenarios) runs via
-`script/build_scala_app.sh` and is not wired into CI.
+Transformation logic is separated from I/O — functions take and return
+DataFrames — so the decode, split, routing, delete-image, date-derivation,
+keying and deduplication logic runs against a local Spark session with no broker
+or object store. 13 cases in CI, pinned to the same engine version the
+containers run, plus a mirrored Scala suite run at build time.
 
 ---
 
 ## Layout
 
 ```
-apps/            Spark jobs: extract_data.py, helper.py, merge_to_iceberg.py
-scala-app/       Scala port (Maven, ScalaTest)
-src/             Faker generator → PostgreSQL
-sql/             REPLICA IDENTITY FULL + status triggers
-pinot/           schemas + REALTIME table configs (5 entities)
-trino/           catalog properties + hot/cold serving views
-superset/        config, bootstrap, dashboards-as-code
-monitoring/      Prometheus, Alertmanager, Grafana, JMX configs
-script/          setup, start/stop, operational scripts
-tests/           pytest unit tests (CI)
-docs/            operational reference
+apps/        streaming job, transformations, consolidation job
+scala-app/   Scala port of the streaming job
+src/         data generator
+sql/         replica identity + triggers
+pinot/       hot-store schemas and table configs
+trino/       catalogs + unified serving views
+superset/    BI config and dashboards-as-code
+monitoring/  Prometheus, Alertmanager, Grafana, JMX configs
+script/      setup, start/stop, operational scripts
+tests/       unit tests
+docs/        operational reference
 ```
 
 ## License
