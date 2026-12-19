@@ -185,37 +185,14 @@ pre-existing Kafka backlog with no source contention bounds it better —
 
 ### Data volume
 
-Bytes per event, measured on disk after the run (so post-compression, including
-Kafka's own index and segment overhead):
+The run moved **1,655 MB in 248s — 6.7 MB/s** end to end, measured on disk:
 
-| Stage | Format | transactions | shippings |
+| Sink | Format | Volume | Rate |
 |---|---|---|---|
-| CDC topic | Avro envelope — `before` + `after` + source | 467 B | 374 B |
-| Clean topic | JSON — `after` plus derived `date` | 432 B | 312 B |
-| Staging | Parquet + snappy | 91 B | 59 B |
-
-Written by the 1M run:
-
-| Sink | Volume | Rate |
-|---|---|---|
-| CDC topics | 802 MB | 3.23 MB/s |
-| Clean topics | 709 MB | 2.86 MB/s |
-| **Kafka total** | **1,511 MB** | **6.09 MB/s** |
-| Staging Parquet | 144 MB | 0.58 MB/s |
-
-That is **868 B per source row across all sinks**.
-
-Two things worth reading off these numbers. The Avro CDC envelope is *larger*
-than the JSON clean payload (467 B vs 432 B) despite binary encoding, because it
-carries both row images and source metadata where the clean topic carries only
-`after` — the envelope costs more than the encoding saves. And Parquet+snappy is
-**4.7× smaller** than the equivalent JSON, which is what makes unbounded
-retention on the staging archive affordable.
-
-Total footprint afterwards: Kafka **2.1 GB**, MinIO **329 MB** (staging 202,
-lakehouse 50, checkpoints 11, DLQ 9), Postgres volume **1.2 GB**. Pinot is
-absent from this table because it has no volume — its segments did not survive
-the stack coming down.
+| CDC topics | Avro | 802 MB | 3.23 MB/s |
+| Clean topics | JSON | 709 MB | 2.86 MB/s |
+| Staging | Parquet + snappy | 144 MB | 0.58 MB/s |
+| **Total** | | **1,655 MB** | **6.67 MB/s** |
 
 ---
 
