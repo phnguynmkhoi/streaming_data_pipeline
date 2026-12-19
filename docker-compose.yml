@@ -258,7 +258,12 @@ services:
     <<: *spark-common
     container_name: worker-a
     ports:
-      - "9091:8080"
+      # The web UI is deliberately not published: 9091 collided with
+      # pushgateway, and whichever container started second failed to bind it,
+      # aborting `docker compose up` for the whole stack. Prometheus scrapes
+      # this worker at worker-a:8080 over the compose network, so nothing is
+      # lost but direct browser access to this one worker's UI -- reach it from
+      # the master UI on 9090 instead.
       - "7000:7000"
   
   spark-worker-b:

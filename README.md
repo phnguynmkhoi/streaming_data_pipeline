@@ -275,11 +275,11 @@ suite runs in `script/build_scala_app.sh`.
 | http://localhost:9021 | Control Center | topic/message inspection — `--profile tools` |
 | http://localhost:8080 | Debezium UI | connector config — `--profile tools` |
 
-MinIO's API is on 10000 because Pinot's controller holds 9000. Spark worker-a's
-UI and Pushgateway are both mapped to host port 9091 — whichever container starts
-second fails to bind it; remap one in `docker-compose.yml` if you need both.
-Worker-b holds 9093, which is why Alertmanager sits on 9094 and Prometheus on
-9099 (Spark master owns 9090).
+MinIO's API is on 10000 because Pinot's controller holds 9000. Spark worker-a
+publishes no UI port — it collided with Pushgateway on 9091 and aborted
+`docker compose up`; Prometheus still scrapes it internally, and the master UI
+links to it. Worker-b holds 9093, which is why Alertmanager sits on 9094 and
+Prometheus on 9099 (Spark master owns 9090).
 
 ---
 

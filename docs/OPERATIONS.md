@@ -104,7 +104,7 @@ cluster state is rebuilt on the next `start_pipeline.sh`.
 | Pushgateway | http://localhost:9091 | batch-job results |
 | MinIO Console | http://localhost:10001 | API on 10000 |
 | Spark Master UI | http://localhost:9090 | drivers on 4040–4060 |
-| Spark Worker UIs | http://localhost:9091 · :9093 | |
+| Spark Worker UI | http://localhost:9093 | worker-b only; worker-a publishes no UI port (see Sharp edges) |
 | Schema Registry | http://localhost:8081 | |
 | Debezium Connect REST | http://localhost:8093 | |
 | Iceberg REST catalog | http://localhost:8181 | |
@@ -320,9 +320,12 @@ and Python 3.9 to match the `spark-cluster:3.1.3` runtime.
 - **Port 9000 is contested.** Pinot's controller uses it, and so does MinIO's
   *internal* API. MinIO is therefore published on **10000** (API) and **10001**
   (console) on the host.
-- **Host port 9091 is double-booked** between `spark-worker-a`'s UI and the
-  Pushgateway; whichever container starts second fails to bind it. Remap one of
-  them in `docker-compose.yml` if you need both.
+- **`spark-worker-a` publishes no web UI port.** It used to map host 9091, which
+  Pushgateway also claims; Pushgateway starts earlier in the dependency order, so
+  worker-a failed to bind and `docker compose up` aborted for the entire stack,
+  leaving Debezium, both Pinot query components and Superset in `Created`.
+  Prometheus scrapes the worker at `worker-a:8080` over the compose network, so
+  only direct browser access was lost — use the master UI on 9090.
 - **`trino` waits on `iceberg-rest` with `condition: service_healthy`, but
   `iceberg-rest` defines no healthcheck.** `start_pipeline.sh` also calls
   `wait_healthy iceberg-rest`, which can only read an empty status.
