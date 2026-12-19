@@ -16,15 +16,28 @@ def create_session(host, port, username, password, database):
     return session
 
 
-def bulk_insert(session, data_class, data):
+DEFAULT_CHUNK_SIZE = 10_000
+
+
+def bulk_insert(session, data_class, data, chunk_size=DEFAULT_CHUNK_SIZE):
+    """Insert rows in chunks, committing each one.
+
+    A single execute() over the whole list sends one statement and keeps the
+    entire payload resident, which does not hold at the row counts the
+    throughput runs use. Committing per chunk also breaks the WAL Debezium has
+    to stream into bounded pieces instead of one multi-million-row transaction.
+    """
     if not data:
         return
-    try:
-        session.execute(insert(data_class), data)
-        session.commit()
-    except Exception as e:
-        session.rollback()
-        print(f"Error bulk inserting {data_class.__tablename__}:", e)
+    for start in range(0, len(data), chunk_size):
+        chunk = data[start:start + chunk_size]
+        try:
+            session.execute(insert(data_class), chunk)
+            session.commit()
+        except Exception as e:
+            session.rollback()
+            print(f"Error bulk inserting {data_class.__tablename__} "
+                  f"rows {start}-{start + len(chunk)}:", e)
 
 
 def update_row(session, data_class, pk_column, pk_value, values):

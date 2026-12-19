@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 import os
 
 from data_generator import DataGenerator
-from db import create_session, bulk_insert, update_row, delete_row
+from db import DEFAULT_CHUNK_SIZE, create_session, bulk_insert, update_row, delete_row
 from models import User, Product, Payment, Shipping, Transaction
 
 fake = faker.Faker()
@@ -107,16 +107,40 @@ def generate_transaction_shipping(users, products, payments):
     return transaction, shipping
 
 
-def seed_transactions_and_shippings(session, users, products, payments):
+def seed_transactions_and_shippings(session, users, products, payments,
+                                    count=TRANSACTION_LENGTH,
+                                    chunk_size=DEFAULT_CHUNK_SIZE,
+                                    retain=True, progress_every=0):
+    """Generate and insert transaction/shipping pairs a chunk at a time.
+
+    Materialising every row before inserting costs gigabytes of process memory
+    at the counts used for throughput runs, so each chunk is generated, written
+    and released. `retain` keeps the rows for --continuous mode's pools; a
+    pure seed run leaves it off and stays flat regardless of `count`.
+    """
     transactions = []
     shippings = []
-    for _ in range(TRANSACTION_LENGTH):
-        transaction, shipping = generate_transaction_shipping(users, products, payments)
-        transactions.append(transaction)
-        shippings.append(shipping)
+    written = 0
+    for start in range(0, count, chunk_size):
+        n = min(chunk_size, count - start)
+        transaction_chunk = []
+        shipping_chunk = []
+        for _ in range(n):
+            transaction, shipping = generate_transaction_shipping(users, products, payments)
+            transaction_chunk.append(transaction)
+            shipping_chunk.append(shipping)
 
-    bulk_insert(session, Shipping, shippings)
-    bulk_insert(session, Transaction, transactions)
+        # Shippings first: transactions reference shipping_id.
+        bulk_insert(session, Shipping, shipping_chunk, chunk_size)
+        bulk_insert(session, Transaction, transaction_chunk, chunk_size)
+        written += n
+
+        if retain:
+            transactions.extend(transaction_chunk)
+            shippings.extend(shipping_chunk)
+        if progress_every and written % progress_every == 0:
+            print(f"[seed] {written}/{count} transactions ({written * 2} rows)", flush=True)
+
     return transactions, shippings
 
 
@@ -217,6 +241,19 @@ def parse_args():
         default=5.0,
         help="Seconds to sleep between events in --continuous mode (default: 5)",
     )
+    parser.add_argument(
+        "--transactions",
+        type=int,
+        default=TRANSACTION_LENGTH,
+        help=f"Transactions to seed; each also creates one shipping, so N yields 2N rows "
+             f"(default: {TRANSACTION_LENGTH})",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_CHUNK_SIZE,
+        help=f"Rows per INSERT/commit (default: {DEFAULT_CHUNK_SIZE})",
+    )
     return parser.parse_args()
 
 
@@ -224,10 +261,22 @@ def main():
     args = parse_args()
     session = create_session(host, port, username, password, db_name)
 
+    started = time.monotonic()
     users = seed_users(session)
     products = seed_products(session)
     payments = seed_payments(session)
-    transactions, shippings = seed_transactions_and_shippings(session, users, products, payments)
+    transactions, shippings = seed_transactions_and_shippings(
+        session, users, products, payments,
+        count=args.transactions,
+        chunk_size=args.chunk_size,
+        # Only --continuous needs the seeded rows afterwards, as mutation pools.
+        retain=args.continuous,
+        progress_every=max(args.chunk_size, args.transactions // 20 or 1),
+    )
+    elapsed = time.monotonic() - started
+    rows = len(users) + len(products) + len(payments) + args.transactions * 2
+    print(f"[seed] {rows} rows in {elapsed:.1f}s = {rows / elapsed:,.0f} rows/s into Postgres",
+          flush=True)
 
     if args.continuous:
         pools = {
