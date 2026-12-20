@@ -159,7 +159,7 @@ of 4 cores, Scala streaming job in client mode. Seeded with
 
 | Stage | Sustained rate | Note |
 |---|---|---|
-| Postgres insert | **8,056 rows/s** | 2,000,180 rows in 248s — the bottleneck |
+| Postgres insert | **8,056 rows/s** | 2,000,180 rows in 248s — the bottleneck (will be better if using other programming language rather than Python) |
 | Debezium → CDC topics | ~4,100 events/s per entity | tracked the source within 10–30k rows |
 | Spark → clean topics | ~4,000 events/s per entity | no backlog accumulated |
 | Pinot ingestion | ~4,000 rows/s per entity | kept pace for the whole run |
